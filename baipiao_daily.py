@@ -21,6 +21,10 @@ ACCOUNTS_ENV = "BAIPIAO_ACCOUNTS"
 SESSION_ENV = "BAIPIAO_SESSION"
 OVERVIEW_PATH = "/api/overview"
 CHECKIN_PATH = "/api/checkin"
+# 邀请任务：/api/referrals 返回可转入返利（available + rebates[]），
+# 每条未冲正、未入账的 rebate 可 POST /api/referrals/<id>/transfer 转入余额。
+REFERRALS_PATH = "/api/referrals"
+REFERRAL_TRANSFER_PATH = "/api/referrals/%s/transfer"
 REQUEST_TIMEOUT = 20
 USER_AGENT = "Mozilla/5.0 Baipiao-Daily/1.0"
 
@@ -205,14 +209,20 @@ def _request_json(
     *,
     headers: Mapping[str, str],
     secrets: Sequence[str],
+    body: Any = None,
 ) -> tuple[Any, int]:
+    request_kwargs: dict[str, Any] = {
+        "headers": dict(headers),
+        "timeout": REQUEST_TIMEOUT,
+        "allow_redirects": False,
+    }
+    if body is not None:
+        request_kwargs["json"] = body
     try:
         response = session.request(
             method,
             url,
-            headers=dict(headers),
-            timeout=REQUEST_TIMEOUT,
-            allow_redirects=False,
+            **request_kwargs,
         )
     except requests.RequestException as exc:
         raise APIError(
@@ -319,9 +329,13 @@ def parse_overview(payload: Any) -> dict[str, Any]:
             "STATUS_UNRECOGNIZED",
             "overview.checkin.checked_in is not boolean",
         )
+    reward_range = checkin.get("range") if isinstance(checkin.get("range"), Mapping) else {}
     return {
         "checked_in": checked_in,
         "date": checkin.get("date"),
+        "reward": _number(checkin.get("reward")),
+        "reward_min": _number(reward_range.get("min")),
+        "reward_max": _number(reward_range.get("max")),
         "balance": _number(payload.get("balance")),
     }
 
@@ -348,6 +362,66 @@ def parse_checkin(payload: Any) -> dict[str, Any]:
         "reward": reward,
         "date": payload.get("date"),
         "balance": _number(payload.get("balance")),
+    }
+
+
+def parse_referrals(payload: Any) -> dict[str, Any]:
+    """解析 /api/referrals：可转入返利 available + rebates[]。"""
+    if not isinstance(payload, Mapping):
+        raise APIError("INVALID_RESPONSE", "referrals payload is missing")
+    raw_rebates = payload.get("rebates")
+    rebates: list[dict[str, Any]] = []
+    if isinstance(raw_rebates, list):
+        for item in raw_rebates:
+            if not isinstance(item, Mapping):
+                continue
+            rebates.append({
+                "id": item.get("id"),
+                "amount": _number(item.get("amount")),
+                "reversed": item.get("reversed_at") not in (None, ""),
+                "ledger_id": item.get("ledger_id") not in (None, ""),
+            })
+    return {"available": _number(payload.get("available")), "rebates": rebates}
+
+
+def transfer_referrals(
+    session: requests.Session,
+    base_url: str,
+    account: Account,
+    secrets: Sequence[str],
+) -> dict[str, Any]:
+    """把可转入的邀请返利逐条转入余额；没有可转入项时只返回状态。"""
+    payload, status = _request_json(
+        session,
+        "GET",
+        base_url + REFERRALS_PATH,
+        headers=_headers(account),
+        secrets=secrets,
+    )
+    parsed = parse_referrals(payload)
+    transferred: list[dict[str, Any]] = []
+    for rebate in parsed["rebates"]:
+        if rebate["reversed"] or rebate["ledger_id"] or rebate["id"] in (None, ""):
+            continue
+        _, transfer_status = _request_json(
+            session,
+            "POST",
+            base_url + REFERRAL_TRANSFER_PATH % rebate["id"],
+            headers=_headers(account),
+            secrets=secrets,
+            body={},
+        )
+        transferred.append({
+            "id": rebate["id"],
+            "amount": rebate["amount"],
+            "http_status": transfer_status,
+        })
+    total = sum(float(item["amount"] or 0) for item in transferred)
+    return {
+        "available": parsed["available"],
+        "transferred": transferred,
+        "transferred_count": len(transferred),
+        "transferred_total": round(total, 10),
     }
 
 
@@ -656,6 +730,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--query", "--status", action="store_true", dest="query")
     parser.add_argument("--only", type=int, default=0)
+    parser.add_argument(
+        "--transfer-referrals",
+        action="store_true",
+        dest="transfer_referrals",
+        help="把可转入的邀请返利逐条转入余额（任务中心的邀请任务）",
+    )
     return parser
 
 
@@ -694,6 +774,44 @@ def main(
         session_factory=session_factory,
         output=output,
     )
+    if getattr(args, "transfer_referrals", False):
+        for account in accounts:
+            session = session_factory()
+            try:
+                outcome = transfer_referrals(
+                    session,
+                    base_url,
+                    account,
+                    [account.session_token],
+                )
+                output({
+                    "account": account.note,
+                    "provider": PROVIDER,
+                    "task": "transfer_referrals",
+                    **outcome,
+                })
+            except APIError as exc:
+                output({
+                    "account": account.note,
+                    "provider": PROVIDER,
+                    "task": "transfer_referrals",
+                    "ok": False,
+                    "result": exc.result,
+                    "message": exc.message,
+                })
+            except Exception as exc:
+                output({
+                    "account": account.note,
+                    "provider": PROVIDER,
+                    "task": "transfer_referrals",
+                    "ok": False,
+                    "result": "UNEXPECTED_ERROR",
+                    "message": _redact(exc, [account.session_token]),
+                })
+            finally:
+                close = getattr(session, "close", None)
+                if callable(close):
+                    close()
     summary = build_summary(results)
     output(summary)
     return 0 if summary["failed"] == 0 else 1

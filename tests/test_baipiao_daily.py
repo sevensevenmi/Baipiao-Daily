@@ -304,5 +304,59 @@ class BaipiaoDailyTests(unittest.TestCase):
         )
 
 
+class BaipiaoReferralTaskTests(unittest.TestCase):
+    def test_parse_referrals_reads_available_and_rebates(self):
+        parsed = baipiao_daily.parse_referrals({
+            "available": 3.5,
+            "rebates": [
+                {"id": 11, "amount": 2.0, "reversed_at": None, "ledger_id": None},
+                {"id": 12, "amount": 1.0, "reversed_at": "2026-12-01", "ledger_id": 5},
+                {"id": 13, "amount": 1.5, "reversed_at": None, "ledger_id": 9},
+            ],
+        })
+        self.assertEqual(3.5, parsed["available"])
+        self.assertEqual(3, len(parsed["rebates"]))
+        self.assertFalse(parsed["rebates"][0]["reversed"])
+        self.assertTrue(parsed["rebates"][1]["reversed"])
+        self.assertTrue(parsed["rebates"][2]["ledger_id"])
+
+    def test_transfer_referrals_posts_only_transferable_rebates(self):
+        factory = SessionFactory([[
+            FakeResponse({"ok": True, "available": 2.0, "rebates": [
+                {"id": 11, "amount": 2.0, "reversed_at": None, "ledger_id": None},
+                {"id": 12, "amount": 1.0, "reversed_at": "2026-12-01", "ledger_id": None},
+                {"id": 13, "amount": 1.5, "reversed_at": None, "ledger_id": 9},
+            ]}),
+            FakeResponse({"ok": True, "balance": 14.5}),
+        ]])
+        session = factory()
+        outcome = baipiao_daily.transfer_referrals(
+            session,
+            "https://example.test",
+            account(),
+            ["session-secret"],
+        )
+        self.assertEqual(1, outcome["transferred_count"])
+        self.assertEqual(2.0, outcome["transferred_total"])
+        self.assertEqual(["GET", "POST"], [call[0] for call in session.calls])
+        self.assertEqual(
+            "https://example.test/api/referrals/11/transfer",
+            session.calls[1][1],
+        )
+        self.assertEqual({}, session.calls[1][2].get("json"))
+
+    def test_transfer_referrals_no_rebates_only_reads(self):
+        factory = SessionFactory([[FakeResponse({"ok": True, "available": 0, "rebates": []})]])
+        session = factory()
+        outcome = baipiao_daily.transfer_referrals(
+            session,
+            "https://example.test",
+            account(),
+            ["session-secret"],
+        )
+        self.assertEqual(0, outcome["transferred_count"])
+        self.assertEqual(["GET"], [call[0] for call in session.calls])
+
+
 if __name__ == "__main__":
     unittest.main()
